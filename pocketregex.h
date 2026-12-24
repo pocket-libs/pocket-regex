@@ -1085,6 +1085,7 @@ typedef struct pr_node {
     struct pr_node *child, *last;           /* what's in it...              */
     struct pr_node *next, *prev;            /* ...& those next to it        */
     int min, max, how, group;
+    int height;                             /* (how deep it goes)          */
 } pr_node;
 #define PR_CHUNK 128
 typedef struct pr_chunk { struct pr_chunk *next; int used; pr_node nodes[PR_CHUNK]; } pr_chunk;
@@ -1138,6 +1139,7 @@ static void pr_append(pr_node *to, pr_node *t) {
     t->next = NULL;
     if (to->last) to->last->next = t; else to->child = t;
     to->last = t;
+    if (to->height <= t->height) to->height = t->height + 1;
 }
 static pr_node *pr_one(pr_reader *r, int op, int32_t x) {
     pr_node *t = pr_new(r, PR_N_ONE);
@@ -1943,6 +1945,8 @@ static pr_node *pr_alternatives(pr_reader *r, int reset) {
             else if (c == '+') again->how = PR_POSSESSIVE, r->i++;
             pr_append(again, t);
             t = again;
+            /* (a{1}{1}{1}...: each of them, one level more - no deeper than groups can get) */
+            if (t->height > 4 * PR_MAX_NESTING) return (pr_node *)pr_wrong(r, "too many repetitions, one inside another");
             pr_skip(r);
         }
         if (r->wrong) return NULL;
@@ -2204,7 +2208,11 @@ static void pr_write_repeat(pr_reader *r, pr_node *t, const pr_first *after) {
         pr_first next = first;
         for (i = 0; i < 4; i++) next.map[i] |= after->map[i];
         next.any |= after->any;
-        for (i = t->max < 0 && t->min ? 1 : 0; i < t->min && !r->wrong; i++) pr_write(r, body, t->max < 0 || i + 1 < t->min || t->max > t->min ? &next : after);
+        for (i = t->max < 0 && t->min ? 1 : 0; i < t->min && !r->wrong; i++) {
+            int had = re->n;
+            pr_write(r, body, t->max < 0 || i + 1 < t->min || t->max > t->min ? &next : after);
+            if (re->n == had) break;        /* (nothing in it: once or a million times, it's the same) */
+        }
         if (t->max < 0) {
             /* (each time, further than the last: or there'd be no end to it) */
             int mark = 0, from;
@@ -2479,7 +2487,7 @@ typedef struct {
     const char *s; size_t n, from;
     unsigned flags;
     int bytes, depth, error;
-    const pr_op *lead; size_t lead_end;
+    const pr_op *lead; size_t lead_end, began;                  /* (began: where this attempt did) */
     int stop; size_t skip;          /* ((*COMMIT) & co.: no more, from here) */
     ptrdiff_t *places;              /* each group's start, end, & where it was opened - then the marks, then \K */
     size_t place_count;
@@ -2677,9 +2685,10 @@ static ptrdiff_t pr_go(pr_run *m, int pc, size_t at, ptrdiff_t behind) {
             }
             case PR_OP_RUN: {
                 const pr_op *one = o + 1;
-                int times = 0;
+                /* (the lead, if it's in a loop: only the first time around) */
+                int times = 0, leads = o == m->lead && at == m->began;
                 while (times < o->min) {
-                    if (at >= n || !(size = pr_step(m, one, at))) { if (o == m->lead) m->lead_end = at; goto fail; }
+                    if (at >= n || !(size = pr_step(m, one, at))) { if (leads) m->lead_end = at; goto fail; }
                     at += (size_t)size;
                     times++;
                 }
@@ -2698,7 +2707,7 @@ static ptrdiff_t pr_go(pr_run *m, int pc, size_t at, ptrdiff_t behind) {
                 }
                 {
                     size_t least = at;
-                    if (o->max < 0) { at = pr_many(m, one, at); if (o == m->lead) m->lead_end = at; }
+                    if (o->max < 0) { at = pr_many(m, one, at); if (leads) m->lead_end = at; }
                     else while (times < o->max && at < n && (size = pr_step(m, one, at)) != 0) at += (size_t)size, times++;
                     if (o->how == PR_GREEDY && at > least) {
                         if (o->x >= 0) {
@@ -2799,8 +2808,9 @@ static ptrdiff_t pr_go(pr_run *m, int pc, size_t at, ptrdiff_t behind) {
                 return (ptrdiff_t)at;
             case PR_OP_MATCH:
                 if (m->frame >= 0) goto returned;
-                if (m->flags & (PR_NOT_EMPTY | PR_NOT_EMPTY_AT_START) && (ptrdiff_t)at == m->places[0] &&
-                    (m->flags & PR_NOT_EMPTY || at == m->from)) goto fail;
+                if (m->flags & (PR_NOT_EMPTY | PR_NOT_EMPTY_AT_START) &&
+                    (m->flags & PR_NOT_EMPTY ? (ptrdiff_t)at == m->places[0] :
+                     (ptrdiff_t)at >= m->places[0] && at == m->from)) goto fail;    /* (>: a \K in a lookbehind) */
                 m->depth--;
                 return (ptrdiff_t)at;
             default: goto fail;
@@ -2954,6 +2964,7 @@ PR_DEF int pr_match(const pr_regex *re, const char *text, size_t len, size_t fro
         m.places[0] = (ptrdiff_t)i;
         m.count = 0;
         m.lead_end = 0;
+        m.began = i;
         m.frame = -1; m.frame_count = 0; m.saved_count = 0;
         m.patience = PR_PATIENCE ? PR_PATIENCE + 32 * (uint64_t)(i - from) : 0;
         end = pr_go(&m, 0, i, -1);
@@ -3008,9 +3019,11 @@ PR_DEF pr_iter pr_begin(const pr_regex *re, const char *text, size_t len) {
 }
 PR_DEF int pr_next(pr_iter *it, pr_span *spans, int max) {
     pr_span one;
+    ptrdiff_t last = (ptrdiff_t)it->from;
     int n;
     if (it->from > it->len) return PR_NONE;
     if (max < 1) { spans = &one; max = 1; }
+again:
     if (it->empty) {        /* (something else, right there - or, further on) */
         n = pr_match(it->re, it->text, it->len, it->from, spans, max, PR_AT_START | PR_NOT_EMPTY_AT_START);
         if (n) goto found;
@@ -3021,6 +3034,8 @@ PR_DEF int pr_next(pr_iter *it, pr_span *spans, int max) {
     n = pr_match(it->re, it->text, it->len, it->from, spans, max, 0);
 found:
     if (n <= 0) { it->from = it->len + 1; return n; }
+    /* (with a \K in a lookbehind, it may be the last one, once more: further on) */
+    if (spans[0].start < last && spans[0].end <= last) { it->empty = 1; goto again; }
     it->empty = spans[0].end <= spans[0].start;
     /* (with a \K in a lookahead, it may even end before it starts) */
     it->from = (size_t)(spans[0].end > spans[0].start ? spans[0].end : spans[0].start);

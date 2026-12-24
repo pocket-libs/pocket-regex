@@ -98,6 +98,14 @@ int main(void) {
     IS("(<)?a(?(1)>)", 0, "<a> a", "0-3(<) 4-5()");
     IS("(?|a(b)|c(d))", 0, "abcd", "0-2(b) 2-4(d)");
     IS("a\\Kb", 0, "ab", "1-2");
+    /* (...in a lookbehind: each one once, & then further on) */
+    IS("(?<=\\Ka)", 0, "aaba", "0-1 1-2 3-4");
+    IS("(?<=\\Ka)|b", 0, "ab", "0-1 1-2");
+    REPLACED("(?<=\\Ka)", "aba", "-", 0, "-b-");
+    /* (a run at the start of a loop: what the 2nd time around says is not about the 1st) */
+    IS("(?:\\w+-\\w-)+!", 0, "a-b-c-!", "2-7");
+    IS("(?:a+b)+c", 0, "aabxaababc", "4-10");
+    IS("(\\w+,)+;", 0, "a,b;c,d,;", "4-9(d,)");
     IS("(?i)a(?-i)b", 0, "Ab AB", "0-2");
     IS("[[:alpha:]]+|[[:^alpha:]]", 0, "ab1", "0-2 2-3");
     IS("\\bfoo\\b", 0, "foo food", "0-3");
@@ -189,6 +197,17 @@ int main(void) {
     CHECK(re && pr_test(re, "zzz", 3) == 0);
     pr_free(re);
     CHECK(!pr_compile("(?:(?:a{60000}b){60000}c){60000}", ALL, 0, &err));
+    /* (nothing, however many times: right away) */
+    re = pr_compile("(?:(?:(?:){65535}){65535}){65535}a", ALL, 0, &err);
+    CHECK(re && pr_test(re, "a", 1) == 1);
+    pr_free(re);
+    /* (repetitions of repetitions: some, but not as many as anyone likes) */
+    big[0] = 'a';
+    for (i = 0; i < 60000; i++) memcpy(big + 1 + 3 * i, "{1}", 3);
+    CHECK(!pr_compile(big, 1 + 3 * 60000, 0, &err) && strstr(err.msg, "too many repetitions"));
+    re = pr_compile(big, 1 + 3 * 100, 0, &err);
+    CHECK(re && pr_test(re, "a", 1) == 1);
+    pr_free(re);
     free(big);
 
     printf("%d checks, %d wrong\n", checks, bad);
